@@ -1,0 +1,6 @@
+{
+  "name": "AliasChat",
+  "description": "Real-time anonymous chat app where users pick a custom nickname and talk in topic rooms without revealing their real identity.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

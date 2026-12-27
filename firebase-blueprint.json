@@ -1,0 +1,155 @@
+{
+  "entities": {
+    "AliasProfile": {
+      "title": "AliasProfile",
+      "description": "Public anonymous nickname profile containing zero PII (no email or real name).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this alias profile." },
+        "nickname": { "type": "string", "description": "Public anonymous display nickname (2-24 chars)." },
+        "avatarKey": { "type": "string", "description": "Identifier for the chosen icon badge." },
+        "avatarColor": { "type": "string", "description": "Hex color string for the avatar badge." },
+        "bio": { "type": "string", "description": "Optional short anonymous vibe/status (max 140 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated on edit." }
+      },
+      "required": ["userId", "nickname", "avatarKey", "avatarColor", "createdAt", "updatedAt"]
+    },
+    "ChatRoom": {
+      "title": "ChatRoom",
+      "description": "Topic-based anonymous chat lounge room.",
+      "type": "object",
+      "properties": {
+        "creatorId": { "type": "string", "description": "UID of the room creator." },
+        "creatorNickname": { "type": "string", "description": "Nickname snapshot of creator." },
+        "title": { "type": "string", "description": "Room title (2-48 chars)." },
+        "description": { "type": "string", "description": "Optional room topic description (max 160 chars)." },
+        "category": {
+          "type": "string",
+          "enum": ["General", "Late Night", "Tech", "Music", "Advice", "Random"]
+        },
+        "roomCode": { "type": "string", "description": "6-character uppercase alphanumeric invite code." },
+        "privateRoom": { "type": "boolean", "description": "True if hidden from public lounge and joinable only by code." },
+        "messageCount": { "type": "integer", "description": "Total messages posted in this room." },
+        "lastMessagePreview": { "type": "string", "description": "Optional short preview of latest message (max 120 chars)." },
+        "lastMessageSender": { "type": "string", "description": "Optional nickname of latest message sender." },
+        "lastActivityAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest activity." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated on modification." }
+      },
+      "required": [
+        "creatorId",
+        "creatorNickname",
+        "title",
+        "category",
+        "roomCode",
+        "privateRoom",
+        "messageCount",
+        "lastActivityAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomCodeLookup": {
+      "title": "RoomCodeLookup",
+      "description": "Direct lookup mapping 6-character uppercase invite code to roomId.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "description": "Target ChatRoom document ID." },
+        "creatorId": { "type": "string", "description": "UID of the creator." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on creation." }
+      },
+      "required": ["roomId", "creatorId", "createdAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Anonymous message inside a ChatRoom.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string", "description": "Denormalized parent room ID for aligned queries." },
+        "senderId": { "type": "string", "description": "UID of the sender (used for delete/block/report enforcement, never displayed)." },
+        "senderNickname": { "type": "string", "description": "Public nickname snapshot at send time." },
+        "senderAvatarKey": { "type": "string", "description": "Avatar icon key snapshot at send time." },
+        "senderAvatarColor": { "type": "string", "description": "Avatar hex color snapshot at send time." },
+        "text": { "type": "string", "description": "Message text body (1-1000 chars)." },
+        "replyToId": { "type": "string", "description": "Optional ID of message being replied to." },
+        "replyToNickname": { "type": "string", "description": "Optional nickname snapshot of replied message." },
+        "replyToPreview": { "type": "string", "description": "Optional short preview of replied message (max 120 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on send." }
+      },
+      "required": ["roomId", "senderId", "senderNickname", "senderAvatarKey", "senderAvatarColor", "text", "createdAt"]
+    },
+    "RoomHistory": {
+      "title": "RoomHistory",
+      "description": "Private per-user record of joined or visited rooms.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string" },
+        "roomTitle": { "type": "string" },
+        "roomCategory": { "type": "string" },
+        "roomCode": { "type": "string" },
+        "privateRoom": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastVisitedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "roomTitle", "roomCategory", "roomCode", "privateRoom", "joinedAt", "lastVisitedAt"]
+    },
+    "BlockedAlias": {
+      "title": "BlockedAlias",
+      "description": "Private per-user blocklist entry.",
+      "type": "object",
+      "properties": {
+        "blockedUserId": { "type": "string" },
+        "blockedNickname": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockedUserId", "blockedNickname", "createdAt"]
+    },
+    "AbuseReport": {
+      "title": "AbuseReport",
+      "description": "Write-only user-submitted abuse report for moderation.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string" },
+        "roomId": { "type": "string" },
+        "messageId": { "type": "string" },
+        "reportedUserId": { "type": "string" },
+        "reportedNickname": { "type": "string" },
+        "reason": { "type": "string", "enum": ["Spam", "Harassment", "Inappropriate", "Other"] },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "roomId", "messageId", "reportedUserId", "reportedNickname", "reason", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/profiles/{userId}": {
+      "schema": { "$ref": "#/entities/AliasProfile" },
+      "description": "User's anonymous public alias profile (zero PII)."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/ChatRoom" },
+      "description": "Anonymous topic chat rooms."
+    },
+    "/room_codes/{code}": {
+      "schema": { "$ref": "#/entities/RoomCodeLookup" },
+      "description": "Direct lookup mapping 6-char room code to roomId."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time anonymous messages in a room."
+    },
+    "/users/{userId}/room_history/{roomId}": {
+      "schema": { "$ref": "#/entities/RoomHistory" },
+      "description": "Private list of rooms joined or visited by the user."
+    },
+    "/users/{userId}/blocked/{blockedUserId}": {
+      "schema": { "$ref": "#/entities/BlockedAlias" },
+      "description": "Private blocklist of abusive aliases."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/AbuseReport" },
+      "description": "Write-only abuse reports."
+    }
+  }
+}
