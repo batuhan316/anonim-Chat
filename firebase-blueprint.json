@@ -105,6 +105,18 @@
       },
       "required": ["blockedUserId", "blockedNickname", "createdAt"]
     },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "Authorized participant entry granting read/write access to private invite-code rooms.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "roomId": { "type": "string" },
+        "joinCode": { "type": "string", "description": "Valid 6-character room invite code." },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "roomId", "joinCode", "joinedAt"]
+    },
     "AbuseReport": {
       "title": "AbuseReport",
       "description": "Write-only user-submitted abuse report for moderation.",
@@ -134,6 +146,10 @@
     "/room_codes/{code}": {
       "schema": { "$ref": "#/entities/RoomCodeLookup" },
       "description": "Direct lookup mapping 6-char room code to roomId."
+    },
+    "/rooms/{roomId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Authorized participant membership entries for private invite-code rooms."
     },
     "/rooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },

@@ -45,6 +45,17 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    function isMember(roomId, userId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId)/members/$(userId));
+    }
+
+    function isRoomAccessible(roomId) {
+      let room = get(/databases/$(database)/documents/rooms/$(roomId)).data;
+      return room.privateRoom == false ||
+             room.creatorId == request.auth.uid ||
+             isMember(roomId, request.auth.uid);
+    }
+
     // --- Domain Schema Validators ---
     function isValidProfile(data) {
       return data.userId is string && isValidId(data.userId) &&
@@ -73,6 +84,24 @@ service cloud.firestore {
              isPastOrNow(data.createdAt);
     }
 
+    function isValidMember(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.roomId is string && isValidId(data.roomId) &&
+             isValidRoomCodeValue(data.joinCode) &&
+             isPastOrNow(data.joinedAt);
+    }
+
+    function hasValidReplyFields(data) {
+      let hasId = 'replyToId' in data;
+      let hasNick = 'replyToNickname' in data;
+      let hasPrev = 'replyToPreview' in data;
+      return (!hasId && !hasNick && !hasPrev) ||
+             (hasId && hasNick && hasPrev &&
+              data.replyToId is string && isValidId(data.replyToId) &&
+              data.replyToNickname is string && data.replyToNickname.size() >= 1 && data.replyToNickname.size() <= 24 &&
+              data.replyToPreview is string && data.replyToPreview.size() >= 1 && data.replyToPreview.size() <= 120);
+    }
+
     function isValidMessage(data) {
       return data.roomId is string && isValidId(data.roomId) &&
              data.senderId is string && isValidId(data.senderId) &&
@@ -80,9 +109,7 @@ service cloud.firestore {
              data.senderAvatarKey is string && data.senderAvatarKey.size() >= 1 && data.senderAvatarKey.size() <= 32 &&
              isValidHexColor(data.senderAvatarColor) &&
              data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
-             (!('replyToId' in data) || (data.replyToId is string && isValidId(data.replyToId))) &&
-             (!('replyToNickname' in data) || (data.replyToNickname is string && data.replyToNickname.size() >= 1 && data.replyToNickname.size() <= 24)) &&
-             (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() >= 1 && data.replyToPreview.size() <= 120));
+             hasValidReplyFields(data);
     }
 
     function isValidRoomHistory(data) {
@@ -112,7 +139,7 @@ service cloud.firestore {
              isPastOrNow(data.createdAt);
     }
 
-    // --- /profiles/{userId}: Anonymous Alias Profile (No PII) ---
+    // --- /profiles/{userId}: Owner-Only Anonymous Alias Profile (Zero PII) ---
     match /profiles/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
@@ -139,8 +166,14 @@ service cloud.firestore {
 
     // --- /rooms/{roomId}: Public & Invite-Code Anonymous Chat Rooms ---
     match /rooms/{roomId} {
-      allow get: if isSignedIn() && isValidId(roomId);
-      // Rules are not filters: clients must query .whereEqualTo("privateRoom", false) or .whereEqualTo("creatorId", uid)
+      // Private rooms are only readable by creator or users who joined with the valid invite code
+      allow get: if isSignedIn() &&
+                    isValidId(roomId) &&
+                    (existing().privateRoom == false ||
+                     existing().creatorId == request.auth.uid ||
+                     isMember(roomId, request.auth.uid));
+
+      // Rules are not filters: clients query privateRoom == false or creatorId == uid
       allow list: if isSignedIn() && (resource.data.privateRoom == false || resource.data.creatorId == request.auth.uid);
 
       allow create: if isSignedIn() &&
@@ -166,7 +199,7 @@ service cloud.firestore {
       allow update: if isSignedIn() &&
                        isValidId(roomId) &&
                        isValidRoom(incoming()) && (
-                         // Action 1: Creator updates room details
+                         // Action 1: Creator updates room metadata
                          (
                            existing().creatorId == request.auth.uid &&
                            incoming().creatorId == existing().creatorId &&
@@ -175,14 +208,19 @@ service cloud.firestore {
                            isPastOrNow(incoming().updatedAt) &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'category', 'privateRoom', 'updatedAt'])
                          ) ||
-                         // Action 2: Authenticated participant bumps activity counters after sending a message
+                         // Action 2: Authorized participant bumps activity counters after sending a message
                          (
+                           (existing().privateRoom == false ||
+                            existing().creatorId == request.auth.uid ||
+                            isMember(roomId, request.auth.uid)) &&
                            incoming().creatorId == existing().creatorId &&
                            incoming().createdAt == existing().createdAt &&
                            incoming().roomCode == existing().roomCode &&
                            incoming().privateRoom == existing().privateRoom &&
                            incoming().title == existing().title &&
                            incoming().messageCount == existing().messageCount + 1 &&
+                           'lastMessagePreview' in incoming() && incoming().lastMessagePreview.size() >= 1 &&
+                           'lastMessageSender' in incoming() && incoming().lastMessageSender.size() >= 2 &&
                            isPastOrNow(incoming().lastActivityAt) &&
                            isPastOrNow(incoming().updatedAt) &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
@@ -193,9 +231,35 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() && isValidId(roomId) && existing().creatorId == request.auth.uid;
 
+      // --- /rooms/{roomId}/members/{memberId}: Private Room Membership Gate ---
+      match /members/{memberId} {
+        allow get: if isOwner(memberId) && isValidId(roomId);
+        allow list: if false;
+
+        allow create: if isOwner(memberId) &&
+                         isValidId(roomId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().roomId == roomId &&
+                         incoming().keys().hasAll(['userId', 'roomId', 'joinCode', 'joinedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'roomId', 'joinCode', 'joinedAt']) &&
+                         isValidMember(incoming()) &&
+                         (
+                           // Creator joining atomically during room creation
+                           (
+                             getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.creatorId == request.auth.uid &&
+                             getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.roomCode == incoming().joinCode
+                           ) ||
+                           // Participant joining with a verified invite code lookup
+                           get(/databases/$(database)/documents/room_codes/$(incoming().joinCode)).data.roomId == roomId
+                         );
+
+        allow update: if false;
+        allow delete: if isOwner(memberId) && isValidId(roomId);
+      }
+
       // --- /rooms/{roomId}/messages/{messageId}: Anonymous Chat Messages ---
       match /messages/{messageId} {
-        allow get: if isSignedIn() && isValidId(roomId) && isValidId(messageId);
+        allow get: if isSignedIn() && isValidId(roomId) && isValidId(messageId) && isRoomAccessible(roomId);
         // Rules are not filters: clients must query .whereEqualTo("roomId", roomId)
         allow list: if isSignedIn() && resource.data.roomId == roomId;
 
@@ -215,7 +279,7 @@ service cloud.firestore {
                          ]) &&
                          isPastOrNow(incoming().createdAt) &&
                          isValidMessage(incoming()) &&
-                         exists(/databases/$(database)/documents/rooms/$(roomId));
+                         isRoomAccessible(roomId);
 
         allow update: if false;
         allow delete: if isSignedIn() && isValidId(roomId) && isValidId(messageId) && existing().senderId == request.auth.uid;
@@ -233,13 +297,14 @@ service cloud.firestore {
                        incoming().keys().hasAll(['roomId', 'creatorId', 'createdAt']) &&
                        incoming().keys().hasOnly(['roomId', 'creatorId', 'createdAt']) &&
                        isValidRoomCodeLookup(incoming()) &&
-                       existsAfter(/databases/$(database)/documents/rooms/$(incoming().roomId));
+                       getAfter(/databases/$(database)/documents/rooms/$(incoming().roomId)).data.creatorId == request.auth.uid &&
+                       getAfter(/databases/$(database)/documents/rooms/$(incoming().roomId)).data.roomCode == code;
 
       allow update: if false;
       allow delete: if isSignedIn() && isValidRoomCodeValue(code) && existing().creatorId == request.auth.uid;
     }
 
-    // --- /users/{userId}/room_history/{roomId}: Private Joined/Visited Rooms ---
+    // --- /users/{userId}/room_history/{roomId}: Strictly Owner-Only ---
     match /users/{userId}/room_history/{roomId} {
       allow get, list: if isOwner(userId);
 
@@ -268,7 +333,7 @@ service cloud.firestore {
       allow delete: if isOwner(userId) && isValidId(roomId);
     }
 
-    // --- /users/{userId}/blocked/{blockedUserId}: Private Blocklist ---
+    // --- /users/{userId}/blocked/{blockedUserId}: Strictly Owner-Only ---
     match /users/{userId}/blocked/{blockedUserId} {
       allow get, list: if isOwner(userId);
 

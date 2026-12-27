@@ -48,6 +48,9 @@ fun MyRoomsScreen(
     onOpenRoomById: (roomId: String, fallbackTitle: String) -> Unit,
     onRoomClick: (ChatRoom) -> Unit,
     onRemoveHistory: (String) -> Unit,
+    hasMoreCreated: Boolean = false,
+    isLoadingMoreCreated: Boolean = false,
+    onLoadMoreCreated: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -112,6 +115,23 @@ fun MyRoomsScreen(
                 } else {
                     items(createdRoomsState.data, key = { "created_${it.id}" }) { room ->
                         RoomCard(room = room, onClick = { onRoomClick(room) })
+                    }
+                    if (hasMoreCreated) {
+                        item(key = "load_more_created") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                androidx.compose.material3.FilledTonalButton(
+                                    onClick = onLoadMoreCreated,
+                                    enabled = !isLoadingMoreCreated,
+                                ) {
+                                    Text(if (isLoadingMoreCreated) "Loading…" else "Load more")
+                                }
+                            }
+                        }
                     }
                 }
             }

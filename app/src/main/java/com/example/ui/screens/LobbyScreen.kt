@@ -67,6 +67,9 @@ fun LobbyScreen(
     onJoinCodeClick: () -> Unit,
     onQuickCreateRoom: (title: String, category: String) -> Unit,
     onAliasClick: () -> Unit,
+    hasMore: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val categories = remember { listOf("All") + RoomCategory.allLabels }
@@ -289,6 +292,24 @@ fun LobbyScreen(
                             room = room,
                             onClick = { onRoomClick(room) },
                         )
+                    }
+                    if (hasMore) {
+                        item(key = "load_more_public") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onLoadMore,
+                                    enabled = !isLoadingMore,
+                                    modifier = Modifier.testTag("lobby_load_more_button"),
+                                ) {
+                                    Text(if (isLoadingMore) "Loading…" else "Load more rooms")
+                                }
+                            }
+                        }
                     }
                 }
             }

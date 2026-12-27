@@ -10,6 +10,7 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -18,6 +19,12 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+
+data class PageResult<T>(
+    val items: List<T>,
+    val lastCursor: DocumentSnapshot?,
+    val hasMore: Boolean,
+)
 
 class AliasChatRepository(
     private val db: FirebaseFirestore,
@@ -49,7 +56,7 @@ class AliasChatRepository(
             throw error
         }
 
-    // --- Alias Profile (Zero PII) ---
+    // --- Alias Profile (Zero PII, Strictly Owner-Only) ---
 
     fun observeProfile(userId: String): Flow<AliasProfile?> = flow {
         val path = "profiles/$userId"
@@ -88,14 +95,15 @@ class AliasChatRepository(
             val docRef = db.collection("profiles").document(uid)
             path = docRef.path
             if (isExisting) {
-                val updates = mutableMapOf<String, Any>(
-                    "nickname" to cleanNickname,
-                    "avatarKey" to avatarKey,
-                    "avatarColor" to avatarColor,
-                    "bio" to cleanBio,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-                docRef.update(updates).await()
+                docRef.update(
+                    mapOf(
+                        "nickname" to cleanNickname,
+                        "avatarKey" to avatarKey,
+                        "avatarColor" to avatarColor,
+                        "bio" to cleanBio,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
             } else {
                 val payload = mutableMapOf<String, Any>(
                     "userId" to uid,
@@ -119,35 +127,103 @@ class AliasChatRepository(
         }
     }
 
-    // --- Rooms ---
+    // --- Rooms (Ordered + Cursor-Paginated) ---
 
-    fun observePublicRooms(userId: String): Flow<List<ChatRoom>> = flow {
+    fun observePublicRoomsPage(userId: String, pageSize: Long = ROOMS_PAGE_SIZE): Flow<PageResult<ChatRoom>> = flow {
         val path = "rooms"
         emitAll(
             db.collection("rooms")
                 .whereEqualTo("privateRoom", false)
-                .limit(60)
+                .orderBy("lastActivityAt", Query.Direction.DESCENDING)
+                .limit(pageSize)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(ChatRoom::class.java, estimate)
-                        .sortedByDescending { it.lastActivityAt ?: it.createdAt ?: Timestamp(0, 0) }
+                    val items = snapshot.toObjects(ChatRoom::class.java, estimate)
+                    PageResult(
+                        items = items,
+                        lastCursor = snapshot.documents.lastOrNull(),
+                        hasMore = snapshot.documents.size >= pageSize,
+                    )
                 }
                 .logStreamErrors(userId, OperationType.LIST, path)
         )
     }
 
-    fun observeCreatedRooms(userId: String): Flow<List<ChatRoom>> = flow {
+    suspend fun loadMorePublicRooms(
+        afterCursor: DocumentSnapshot,
+        pageSize: Long = ROOMS_PAGE_SIZE,
+    ): Result<PageResult<ChatRoom>> {
+        val path = "rooms"
+        return try {
+            requireUserId()
+            val snapshot = db.collection("rooms")
+                .whereEqualTo("privateRoom", false)
+                .orderBy("lastActivityAt", Query.Direction.DESCENDING)
+                .startAfter(afterCursor)
+                .limit(pageSize)
+                .get()
+                .await()
+            Result.success(
+                PageResult(
+                    items = snapshot.toObjects(ChatRoom::class.java, estimate),
+                    lastCursor = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCreatedRoomsPage(userId: String, pageSize: Long = ROOMS_PAGE_SIZE): Flow<PageResult<ChatRoom>> = flow {
         val path = "rooms"
         emitAll(
             db.collection("rooms")
                 .whereEqualTo("creatorId", userId)
+                .orderBy("lastActivityAt", Query.Direction.DESCENDING)
+                .limit(pageSize)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(ChatRoom::class.java, estimate)
-                        .sortedByDescending { it.lastActivityAt ?: it.createdAt ?: Timestamp(0, 0) }
+                    PageResult(
+                        items = snapshot.toObjects(ChatRoom::class.java, estimate),
+                        lastCursor = snapshot.documents.lastOrNull(),
+                        hasMore = snapshot.documents.size >= pageSize,
+                    )
                 }
                 .logStreamErrors(userId, OperationType.LIST, path)
         )
+    }
+
+    suspend fun loadMoreCreatedRooms(
+        afterCursor: DocumentSnapshot,
+        pageSize: Long = ROOMS_PAGE_SIZE,
+    ): Result<PageResult<ChatRoom>> {
+        val path = "rooms"
+        return try {
+            val uid = requireUserId()
+            val snapshot = db.collection("rooms")
+                .whereEqualTo("creatorId", uid)
+                .orderBy("lastActivityAt", Query.Direction.DESCENDING)
+                .startAfter(afterCursor)
+                .limit(pageSize)
+                .get()
+                .await()
+            Result.success(
+                PageResult(
+                    items = snapshot.toObjects(ChatRoom::class.java, estimate),
+                    lastCursor = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
     fun observeRoom(userId: String, roomId: String): Flow<ChatRoom?> = flow {
@@ -162,6 +238,9 @@ class AliasChatRepository(
         )
     }
 
+    /**
+     * Atomically creates room, invite code lookup, creator membership, and room_history in ONE batch.
+     */
     suspend fun createRoom(
         profile: AliasProfile,
         title: String,
@@ -185,6 +264,8 @@ class AliasChatRepository(
 
             val roomRef = db.collection("rooms").document()
             val codeRef = db.collection("room_codes").document(roomCode)
+            val memberRef = roomRef.collection("members").document(uid)
+            val historyRef = db.collection("users").document(uid).collection("room_history").document(roomRef.id)
             path = roomRef.path
 
             val roomPayload = mutableMapOf<String, Any>(
@@ -209,24 +290,43 @@ class AliasChatRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
             )
 
+            val memberPayload = mapOf(
+                "userId" to uid,
+                "roomId" to roomRef.id,
+                "joinCode" to roomCode,
+                "joinedAt" to FieldValue.serverTimestamp(),
+            )
+
+            val historyPayload = mapOf(
+                "roomId" to roomRef.id,
+                "roomTitle" to cleanTitle,
+                "roomCategory" to safeCategory,
+                "roomCode" to roomCode,
+                "privateRoom" to privateRoom,
+                "joinedAt" to FieldValue.serverTimestamp(),
+                "lastVisitedAt" to FieldValue.serverTimestamp(),
+            )
+
             val batch = db.batch()
             batch.set(roomRef, roomPayload)
             batch.set(codeRef, codePayload)
+            batch.set(memberRef, memberPayload)
+            batch.set(historyRef, historyPayload)
             batch.commit().await()
 
-            val created = ChatRoom(
-                id = roomRef.id,
-                creatorId = uid,
-                creatorNickname = profile.nickname,
-                title = cleanTitle,
-                description = cleanDesc,
-                category = safeCategory,
-                roomCode = roomCode,
-                privateRoom = privateRoom,
-                messageCount = 0L,
+            Result.success(
+                ChatRoom(
+                    id = roomRef.id,
+                    creatorId = uid,
+                    creatorNickname = profile.nickname,
+                    title = cleanTitle,
+                    description = cleanDesc,
+                    category = safeCategory,
+                    roomCode = roomCode,
+                    privateRoom = privateRoom,
+                    messageCount = 0L,
+                )
             )
-            recordRoomHistory(created)
-            Result.success(created)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -235,11 +335,15 @@ class AliasChatRepository(
         }
     }
 
-    suspend fun findRoomByCode(rawCode: String): Result<ChatRoom> {
+    /**
+     * Resolves room by invite code, records membership BEFORE reading private room doc,
+     * and atomically updates room_history in the same flow.
+     */
+    suspend fun joinRoomByCode(rawCode: String, knownHistoryRoomIds: Set<String>): Result<ChatRoom> {
         val code = rawCode.trim().uppercase()
         var path = "room_codes/$code"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             require(Regex("^[A-Z0-9]{6}$").matches(code)) {
                 "Enter a valid 6-character room code."
             }
@@ -249,10 +353,28 @@ class AliasChatRepository(
             }
             val roomId = codeDoc.getString("roomId")
                 ?: return Result.failure(IllegalStateException("Invalid room code record."))
+
+            // Register membership so private room get() and message create() rules authorize this user
+            val memberRef = db.collection("rooms").document(roomId).collection("members").document(uid)
+            path = memberRef.path
+            val memberDoc = memberRef.get().await()
+            if (!memberDoc.exists()) {
+                memberRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "roomId" to roomId,
+                        "joinCode" to code,
+                        "joinedAt" to FieldValue.serverTimestamp(),
+                    )
+                ).await()
+            }
+
             path = "rooms/$roomId"
             val roomDoc = db.collection("rooms").document(roomId).get().await()
             val room = roomDoc.toObject(ChatRoom::class.java, estimate)
                 ?: return Result.failure(IllegalArgumentException("That room is no longer available."))
+
+            recordRoomHistory(room, alreadyInHistory = room.id in knownHistoryRoomIds)
             Result.success(room)
         } catch (e: CancellationException) {
             throw e
@@ -262,16 +384,22 @@ class AliasChatRepository(
         }
     }
 
+    /**
+     * Atomically deletes room, invite code lookup, creator membership, and creator's history bookmark.
+     */
     suspend fun deleteRoom(room: ChatRoom): Result<Unit> {
         val path = "rooms/${room.id}"
         return try {
             val uid = requireUserId()
             check(room.creatorId == uid) { "Only the creator can delete this room." }
             val batch = db.batch()
-            batch.delete(db.collection("rooms").document(room.id))
+            val roomRef = db.collection("rooms").document(room.id)
+            batch.delete(roomRef)
             if (room.roomCode.length == ValidationBounds.ROOM_CODE_LENGTH) {
                 batch.delete(db.collection("room_codes").document(room.roomCode))
             }
+            batch.delete(roomRef.collection("members").document(uid))
+            batch.delete(db.collection("users").document(uid).collection("room_history").document(room.id))
             batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -282,22 +410,64 @@ class AliasChatRepository(
         }
     }
 
-    // --- Messages ---
+    // --- Messages (Newest Page Live + Cursor-Paginated Older History) ---
 
-    fun observeMessages(userId: String, roomId: String): Flow<List<ChatMessage>> = flow {
+    fun observeLatestMessagesPage(
+        userId: String,
+        roomId: String,
+        pageSize: Long = MESSAGES_PAGE_SIZE,
+    ): Flow<PageResult<ChatMessage>> = flow {
         val path = "rooms/$roomId/messages"
         emitAll(
             db.collection("rooms").document(roomId)
                 .collection("messages")
                 .whereEqualTo("roomId", roomId)
-                .limit(150)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(pageSize)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(ChatMessage::class.java, estimate)
-                        .sortedBy { it.createdAt ?: Timestamp(Long.MAX_VALUE / 1000, 0) }
+                    // Reverse so UI renders chronologically (oldest -> newest)
+                    val chronological = snapshot.toObjects(ChatMessage::class.java, estimate).reversed()
+                    PageResult(
+                        items = chronological,
+                        lastCursor = snapshot.documents.lastOrNull(), // Oldest doc in this descending page
+                        hasMore = snapshot.documents.size >= pageSize,
+                    )
                 }
                 .logStreamErrors(userId, OperationType.LIST, path)
         )
+    }
+
+    suspend fun loadEarlierMessages(
+        roomId: String,
+        beforeCursor: DocumentSnapshot,
+        pageSize: Long = MESSAGES_PAGE_SIZE,
+    ): Result<PageResult<ChatMessage>> {
+        val path = "rooms/$roomId/messages"
+        return try {
+            requireUserId()
+            val snapshot = db.collection("rooms").document(roomId)
+                .collection("messages")
+                .whereEqualTo("roomId", roomId)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .startAfter(beforeCursor)
+                .limit(pageSize)
+                .get()
+                .await()
+            val chronological = snapshot.toObjects(ChatMessage::class.java, estimate).reversed()
+            Result.success(
+                PageResult(
+                    items = chronological,
+                    lastCursor = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
     suspend fun sendMessage(
@@ -326,7 +496,7 @@ class AliasChatRepository(
                 "text" to cleanText,
                 "createdAt" to FieldValue.serverTimestamp(),
             )
-            if (replyTo != null && replyTo.id.isNotBlank()) {
+            if (replyTo != null && replyTo.id.isNotBlank() && replyTo.senderNickname.isNotBlank() && replyTo.text.isNotBlank()) {
                 msgPayload["replyToId"] = replyTo.id
                 msgPayload["replyToNickname"] = replyTo.senderNickname.take(ValidationBounds.NICKNAME_MAX)
                 msgPayload["replyToPreview"] = replyTo.text.take(ValidationBounds.PREVIEW_MAX)
@@ -371,22 +541,23 @@ class AliasChatRepository(
         }
     }
 
-    // --- User Room History ---
+    // --- User Room History (Capped & Ordered) ---
 
     fun observeRoomHistory(userId: String): Flow<List<RoomHistory>> = flow {
         val path = "users/$userId/room_history"
         emitAll(
             db.collection("users").document(userId).collection("room_history")
+                .orderBy("lastVisitedAt", Query.Direction.DESCENDING)
+                .limit(HISTORY_LIMIT)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(RoomHistory::class.java, estimate)
-                        .sortedByDescending { it.lastVisitedAt ?: it.joinedAt ?: Timestamp(0, 0) }
                 }
                 .logStreamErrors(userId, OperationType.LIST, path)
         )
     }
 
-    suspend fun recordRoomHistory(room: ChatRoom): Result<Unit> {
+    suspend fun recordRoomHistory(room: ChatRoom, alreadyInHistory: Boolean): Result<Unit> {
         var path = "users/${auth.currentUser?.uid ?: "unauthenticated"}/room_history/${room.id}"
         return try {
             val uid = requireUserId()
@@ -395,8 +566,8 @@ class AliasChatRepository(
             }
             val ref = db.collection("users").document(uid).collection("room_history").document(room.id)
             path = ref.path
-            val existing = ref.get().await()
-            if (existing.exists()) {
+            if (alreadyInHistory) {
+                // Single update write with NO preceding get() read
                 ref.update(
                     mapOf(
                         "roomTitle" to room.title.take(ValidationBounds.ROOM_TITLE_MAX),
@@ -442,16 +613,17 @@ class AliasChatRepository(
         }
     }
 
-    // --- Safety: Block & Report ---
+    // --- Safety: Block & Report (Capped & Ordered) ---
 
     fun observeBlockedAliases(userId: String): Flow<List<BlockedAlias>> = flow {
         val path = "users/$userId/blocked"
         emitAll(
             db.collection("users").document(userId).collection("blocked")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(BLOCKED_LIMIT)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(BlockedAlias::class.java, estimate)
-                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
                 }
                 .logStreamErrors(userId, OperationType.LIST, path)
         )
@@ -533,5 +705,12 @@ class AliasChatRepository(
             handleFirestoreError(e, OperationType.CREATE, path)
             Result.failure(e)
         }
+    }
+
+    companion object {
+        const val ROOMS_PAGE_SIZE = 20L
+        const val MESSAGES_PAGE_SIZE = 30L
+        const val HISTORY_LIMIT = 25L
+        const val BLOCKED_LIMIT = 50L
     }
 }

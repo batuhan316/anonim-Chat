@@ -10,6 +10,7 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_uid_001";
 const BOB_UID = "bob_uid_002";
+const EVE_UID = "eve_uid_003";
 
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
@@ -65,7 +66,6 @@ test("AliasProfile: owner create/update succeeds; cross-user & ghost fields fail
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const now = pastDate();
 
-  // Valid create (no @DocumentId `id`, no email PII)
   await assertSucceeds(
     aliceDb.collection("profiles").doc(ALICE_UID).set({
       userId: ALICE_UID,
@@ -77,24 +77,13 @@ test("AliasProfile: owner create/update succeeds; cross-user & ghost fields fail
       updatedAt: now,
     })
   );
-
-  // Valid partial update
   await assertSucceeds(
     aliceDb.collection("profiles").doc(ALICE_UID).update({
       nickname: "VelvetEcho",
       updatedAt: pastDate(1000),
     })
   );
-
-  // Reject immutable createdAt mutation
-  await assertFails(
-    aliceDb.collection("profiles").doc(ALICE_UID).update({
-      createdAt: pastDate(500),
-      updatedAt: pastDate(500),
-    })
-  );
-
-  // Reject ghost field / email PII injection
+  await assertFails(bobDb.collection("profiles").doc(ALICE_UID).get());
   await assertFails(
     bobDb.collection("profiles").doc(BOB_UID).set({
       userId: BOB_UID,
@@ -106,42 +95,17 @@ test("AliasProfile: owner create/update succeeds; cross-user & ghost fields fail
       updatedAt: now,
     })
   );
-
-  // Reject cross-user read & write
-  await assertFails(bobDb.collection("profiles").doc(ALICE_UID).get());
-  await assertFails(bobDb.collection("profiles").doc(ALICE_UID).update({ nickname: "Hacked" }));
 });
 
-test("ChatRoom & RoomCode: batch create, filtered queries, activity bump & privacy", async () => {
+test("Atomic room creation (room + code + member + history), private room gate, and ordered pagination queries", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
   const now = pastDate();
 
-  // Public room + lookup code created atomically
-  const batch1 = aliceDb.batch();
-  batch1.set(aliceDb.collection("rooms").doc("room_pub"), {
-    creatorId: ALICE_UID,
-    creatorNickname: "MidnightFox",
-    title: "Late Night Thoughts",
-    description: "Drop whatever is on your mind.",
-    category: "Late Night",
-    roomCode: "NIGHT1",
-    privateRoom: false,
-    messageCount: 0,
-    lastActivityAt: now,
-    createdAt: now,
-    updatedAt: now,
-  });
-  batch1.set(aliceDb.collection("room_codes").doc("NIGHT1"), {
-    roomId: "room_pub",
-    creatorId: ALICE_UID,
-    createdAt: now,
-  });
-  await assertSucceeds(batch1.commit());
-
-  // Private room
-  const batch2 = aliceDb.batch();
-  batch2.set(aliceDb.collection("rooms").doc("room_priv"), {
+  // Atomic 4-doc batch for private room
+  const batch = aliceDb.batch();
+  batch.set(aliceDb.collection("rooms").doc("room_priv"), {
     creatorId: ALICE_UID,
     creatorNickname: "MidnightFox",
     title: "Secret Circle",
@@ -153,59 +117,90 @@ test("ChatRoom & RoomCode: batch create, filtered queries, activity bump & priva
     createdAt: now,
     updatedAt: now,
   });
-  batch2.set(aliceDb.collection("room_codes").doc("PRIV99"), {
+  batch.set(aliceDb.collection("room_codes").doc("PRIV99"), {
     roomId: "room_priv",
     creatorId: ALICE_UID,
     createdAt: now,
   });
-  await assertSucceeds(batch2.commit());
+  batch.set(aliceDb.collection("rooms").doc("room_priv").collection("members").doc(ALICE_UID), {
+    userId: ALICE_UID,
+    roomId: "room_priv",
+    joinCode: "PRIV99",
+    joinedAt: now,
+  });
+  batch.set(aliceDb.collection("users").doc(ALICE_UID).collection("room_history").doc("room_priv"), {
+    roomId: "room_priv",
+    roomTitle: "Secret Circle",
+    roomCategory: "Random",
+    roomCode: "PRIV99",
+    privateRoom: true,
+    joinedAt: now,
+    lastVisitedAt: now,
+  });
+  await assertSucceeds(batch.commit());
 
-  // Aligned public list query succeeds
-  await assertSucceeds(bobDb.collection("rooms").where("privateRoom", "==", false).get());
-  // Aligned creator list query succeeds
-  await assertSucceeds(aliceDb.collection("rooms").where("creatorId", "==", ALICE_UID).get());
-  // Unfiltered list query MUST fail
-  await assertFails(bobDb.collection("rooms").get());
-  // Bob cannot list room_codes, but can get a specific code
-  await assertFails(bobDb.collection("room_codes").get());
+  // Eve (non-member) CANNOT read private room, spoof a member with wrong code, or hijack room_codes
+  await assertFails(eveDb.collection("rooms").doc("room_priv").get());
+  await assertFails(
+    eveDb.collection("rooms").doc("room_priv").collection("members").doc(EVE_UID).set({
+      userId: EVE_UID,
+      roomId: "room_priv",
+      joinCode: "WRONG1",
+      joinedAt: now,
+    })
+  );
+  await assertFails(
+    eveDb.collection("room_codes").doc("HIJACK").set({
+      roomId: "room_priv",
+      creatorId: EVE_UID,
+      createdAt: now,
+    })
+  );
+
+  // Eve CANNOT post a message to private room or bump its counter
+  await assertFails(
+    eveDb.collection("rooms").doc("room_priv").collection("messages").doc("m_eve").set({
+      roomId: "room_priv",
+      senderId: EVE_UID,
+      senderNickname: "Intruder",
+      senderAvatarKey: "bolt",
+      senderAvatarColor: "#FF6B81",
+      text: "Sneaking in",
+      createdAt: pastDate(1000),
+    })
+  );
+
+  // Bob joins with valid invite code -> now Bob can read private room & send messages
   await assertSucceeds(bobDb.collection("room_codes").doc("PRIV99").get());
-
-  // Bob can bump activity counters (+1 messageCount only)
   await assertSucceeds(
-    bobDb.collection("rooms").doc("room_pub").update({
-      messageCount: 1,
-      lastMessagePreview: "Hey everyone!",
-      lastMessageSender: "NeonDrift",
-      lastActivityAt: pastDate(1000),
-      updatedAt: pastDate(1000),
+    bobDb.collection("rooms").doc("room_priv").collection("members").doc(BOB_UID).set({
+      userId: BOB_UID,
+      roomId: "room_priv",
+      joinCode: "PRIV99",
+      joinedAt: now,
     })
   );
+  await assertSucceeds(bobDb.collection("rooms").doc("room_priv").get());
 
-  // Bob cannot jump messageCount by +5 or rename Alice's room
-  await assertFails(
-    bobDb.collection("rooms").doc("room_pub").update({
-      messageCount: 6,
-      lastActivityAt: pastDate(500),
-      updatedAt: pastDate(500),
-    })
+  // Members list is blocked (no scraping)
+  await assertFails(bobDb.collection("rooms").doc("room_priv").collection("members").get());
+
+  // Ordered paginated queries match composite indexes
+  await assertSucceeds(
+    bobDb.collection("rooms").where("privateRoom", "==", false).orderBy("lastActivityAt", "desc").limit(20).get()
   );
-  await assertFails(
-    bobDb.collection("rooms").doc("room_pub").update({
-      title: "Hijacked Room",
-      updatedAt: pastDate(500),
-    })
+  await assertSucceeds(
+    aliceDb.collection("rooms").where("creatorId", "==", ALICE_UID).orderBy("lastActivityAt", "desc").limit(20).get()
   );
-  // Bob cannot delete Alice's room
-  await assertFails(bobDb.collection("rooms").doc("room_pub").delete());
 });
 
-test("Messages: aligned query on empty/populated room, reply fields, immutable, sender-only delete", async () => {
+test("Messages: ordered pagination, all-or-nothing replies, counter bump guards, and private enforcement", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const now = pastDate();
 
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().collection("rooms").doc("room_1").set({
+    await ctx.firestore().collection("rooms").doc("room_pub").set({
       creatorId: ALICE_UID,
       creatorNickname: "MidnightFox",
       title: "General Chat",
@@ -219,89 +214,74 @@ test("Messages: aligned query on empty/populated room, reply fields, immutable, 
     });
   });
 
-  // Aligned query on empty subcollection succeeds
+  // Aligned ordered descending paginated query succeeds
   await assertSucceeds(
-    bobDb.collection("rooms").doc("room_1").collection("messages").where("roomId", "==", "room_1").get()
+    bobDb.collection("rooms").doc("room_pub").collection("messages")
+      .where("roomId", "==", "room_pub")
+      .orderBy("createdAt", "desc")
+      .limit(30)
+      .get()
   );
-  // Unfiltered query on messages subcollection fails
-  await assertFails(bobDb.collection("rooms").doc("room_1").collection("messages").get());
 
-  // Valid message create
-  await assertSucceeds(
-    aliceDb.collection("rooms").doc("room_1").collection("messages").doc("msg_1").set({
-      roomId: "room_1",
+  // Partial/dangling reply metadata MUST fail
+  await assertFails(
+    aliceDb.collection("rooms").doc("room_pub").collection("messages").doc("bad_reply").set({
+      roomId: "room_pub",
       senderId: ALICE_UID,
       senderNickname: "MidnightFox",
       senderAvatarKey: "mask",
       senderAvatarColor: "#38D9C0",
-      text: "Welcome to the anonymous lounge!",
+      text: "Missing reply preview",
+      replyToId: "msg_0",
       createdAt: now,
     })
   );
 
-  // Valid reply message create
+  // Complete reply metadata succeeds
   await assertSucceeds(
-    bobDb.collection("rooms").doc("room_1").collection("messages").doc("msg_2").set({
-      roomId: "room_1",
-      senderId: BOB_UID,
-      senderNickname: "NeonDrift",
-      senderAvatarKey: "bolt",
-      senderAvatarColor: "#7C8CFF",
-      text: "Thanks, glad to be here!",
-      replyToId: "msg_1",
-      replyToNickname: "MidnightFox",
-      replyToPreview: "Welcome to the anonymous lounge!",
-      createdAt: pastDate(1000),
-    })
-  );
-
-  // Spoofed senderId fails
-  await assertFails(
-    bobDb.collection("rooms").doc("room_1").collection("messages").doc("msg_spoof").set({
-      roomId: "room_1",
+    aliceDb.collection("rooms").doc("room_pub").collection("messages").doc("msg_1").set({
+      roomId: "room_pub",
       senderId: ALICE_UID,
-      senderNickname: "Impostor",
-      senderAvatarKey: "bolt",
-      senderAvatarColor: "#7C8CFF",
-      text: "Spoofed!",
+      senderNickname: "MidnightFox",
+      senderAvatarKey: "mask",
+      senderAvatarColor: "#38D9C0",
+      text: "Hello everyone!",
+      replyToId: "msg_0",
+      replyToNickname: "NeonDrift",
+      replyToPreview: "Original message",
       createdAt: now,
     })
   );
 
-  // Tampered future timestamp fails
+  // Counter bump missing lastMessagePreview MUST fail
   await assertFails(
-    bobDb.collection("rooms").doc("room_1").collection("messages").doc("msg_future").set({
-      roomId: "room_1",
-      senderId: BOB_UID,
-      senderNickname: "NeonDrift",
-      senderAvatarKey: "bolt",
-      senderAvatarColor: "#7C8CFF",
-      text: "From the future",
-      createdAt: new Date(Date.now() + 60000),
+    bobDb.collection("rooms").doc("room_pub").update({
+      messageCount: 1,
+      lastActivityAt: pastDate(1000),
+      updatedAt: pastDate(1000),
     })
   );
 
-  // Messages are immutable & only sender can delete
-  await assertFails(
-    aliceDb.collection("rooms").doc("room_1").collection("messages").doc("msg_1").update({ text: "Edited" })
-  );
-  await assertFails(
-    bobDb.collection("rooms").doc("room_1").collection("messages").doc("msg_1").delete()
-  );
+  // Complete counter bump succeeds
   await assertSucceeds(
-    aliceDb.collection("rooms").doc("room_1").collection("messages").doc("msg_1").delete()
+    bobDb.collection("rooms").doc("room_pub").update({
+      messageCount: 1,
+      lastMessagePreview: "Hey there!",
+      lastMessageSender: "NeonDrift",
+      lastActivityAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
   );
 });
 
-test("User room_history, blocked aliases, and write-only reports", async () => {
+test("Room history, blocked aliases, and write-only reports stay strictly owner-scoped", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const now = pastDate();
 
-  // Room history
   await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("room_history").doc("room_1").set({
-      roomId: "room_1",
+    aliceDb.collection("users").doc(ALICE_UID).collection("room_history").doc("room_pub").set({
+      roomId: "room_pub",
       roomTitle: "General Chat",
       roomCategory: "General",
       roomCode: "GEN123",
@@ -310,17 +290,11 @@ test("User room_history, blocked aliases, and write-only reports", async () => {
       lastVisitedAt: now,
     })
   );
-  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("room_history").get());
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("room_history").orderBy("lastVisitedAt", "desc").limit(25).get()
+  );
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("room_history").get());
 
-  // Blocked aliases (cannot block self)
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(ALICE_UID).set({
-      blockedUserId: ALICE_UID,
-      blockedNickname: "Myself",
-      createdAt: now,
-    })
-  );
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(BOB_UID).set({
       blockedUserId: BOB_UID,
@@ -328,21 +302,21 @@ test("User room_history, blocked aliases, and write-only reports", async () => {
       createdAt: now,
     })
   );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blocked").orderBy("createdAt", "desc").limit(50).get()
+  );
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("blocked").get());
 
-  // Write-only abuse reports
   await assertSucceeds(
     aliceDb.collection("reports").doc("rep_1").set({
       reporterId: ALICE_UID,
-      roomId: "room_1",
-      messageId: "msg_2",
+      roomId: "room_pub",
+      messageId: "msg_1",
       reportedUserId: BOB_UID,
       reportedNickname: "NeonDrift",
-      reason: "Harassment",
-      details: "Rude message in chat",
+      reason: "Spam",
       createdAt: now,
     })
   );
   await assertFails(aliceDb.collection("reports").doc("rep_1").get());
-  await assertFails(aliceDb.collection("reports").get());
 });

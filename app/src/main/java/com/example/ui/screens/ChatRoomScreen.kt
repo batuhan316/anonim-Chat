@@ -92,6 +92,7 @@ import kotlinx.coroutines.launch
 fun ChatRoomScreen(
     viewModel: ChatRoomViewModel,
     profile: AliasProfile,
+    blockedIds: Set<String>,
     fallbackTitle: String,
     onBack: () -> Unit,
 ) {
@@ -99,7 +100,8 @@ fun ChatRoomScreen(
 
     val roomState by viewModel.roomState.collectAsStateWithLifecycle()
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
-    val blockedIds by viewModel.blockedIds.collectAsStateWithLifecycle()
+    val hasMoreMessages by viewModel.hasMoreMessages.collectAsStateWithLifecycle()
+    val isLoadingEarlier by viewModel.isLoadingEarlier.collectAsStateWithLifecycle()
     val replyTarget by viewModel.replyTarget.collectAsStateWithLifecycle()
     val isSending by viewModel.isSending.collectAsStateWithLifecycle()
 
@@ -124,8 +126,9 @@ fun ChatRoomScreen(
         list.filter { it.senderId !in blockedIds }
     }
 
-    LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty()) {
+    val lastMessageId = visibleMessages.lastOrNull()?.id
+    LaunchedEffect(lastMessageId) {
+        if (visibleMessages.isNotEmpty() && !isLoadingEarlier) {
             listState.animateScrollToItem(visibleMessages.lastIndex)
         }
     }
@@ -375,6 +378,24 @@ fun ChatRoomScreen(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            if (hasMoreMessages) {
+                                item(key = "load_earlier_messages") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        androidx.compose.material3.FilledTonalButton(
+                                            onClick = viewModel::loadEarlierMessages,
+                                            enabled = !isLoadingEarlier,
+                                            modifier = Modifier.testTag("chat_load_earlier_button"),
+                                        ) {
+                                            Text(if (isLoadingEarlier) "Loading…" else "Load earlier messages")
+                                        }
+                                    }
+                                }
+                            }
                             itemsIndexed(
                                 items = visibleMessages,
                                 key = { _, msg -> msg.id },

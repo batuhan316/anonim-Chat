@@ -150,6 +150,11 @@ private fun AuthenticatedApp(currentUserId: String) {
     val createdRoomsState by appViewModel.createdRoomsState.collectAsStateWithLifecycle()
     val roomHistoryState by appViewModel.roomHistoryState.collectAsStateWithLifecycle()
     val blockedAliasesState by appViewModel.blockedAliasesState.collectAsStateWithLifecycle()
+    val blockedIds by appViewModel.blockedIds.collectAsStateWithLifecycle()
+    val hasMorePublicRooms by appViewModel.hasMorePublicRooms.collectAsStateWithLifecycle()
+    val isLoadingMorePublic by appViewModel.isLoadingMorePublic.collectAsStateWithLifecycle()
+    val hasMoreCreatedRooms by appViewModel.hasMoreCreatedRooms.collectAsStateWithLifecycle()
+    val isLoadingMoreCreated by appViewModel.isLoadingMoreCreated.collectAsStateWithLifecycle()
     val selectedCategory by appViewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by appViewModel.searchQuery.collectAsStateWithLifecycle()
     val isBusy by appViewModel.isBusy.collectAsStateWithLifecycle()
@@ -231,6 +236,7 @@ private fun AuthenticatedApp(currentUserId: String) {
                         ChatRoomScreen(
                             viewModel = roomViewModel,
                             profile = profile,
+                            blockedIds = blockedIds,
                             fallbackTitle = openRoomFallbackTitle,
                             onBack = { openRoomId = null },
                         )
@@ -326,6 +332,9 @@ private fun AuthenticatedApp(currentUserId: String) {
                                                 }
                                             },
                                             onAliasClick = { currentTab = HomeTab.ALIAS },
+                                            hasMore = hasMorePublicRooms,
+                                            isLoadingMore = isLoadingMorePublic,
+                                            onLoadMore = appViewModel::loadMorePublicRooms,
                                             modifier = contentMod,
                                         )
 
@@ -342,6 +351,9 @@ private fun AuthenticatedApp(currentUserId: String) {
                                                 openRoomId = room.id
                                             },
                                             onRemoveHistory = appViewModel::removeFromHistory,
+                                            hasMoreCreated = hasMoreCreatedRooms,
+                                            isLoadingMoreCreated = isLoadingMoreCreated,
+                                            onLoadMoreCreated = appViewModel::loadMoreCreatedRooms,
                                             modifier = contentMod,
                                         )
 
